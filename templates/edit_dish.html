@@ -3,26 +3,31 @@
 {% block content %}
 <h1>Edit Dish</h1>
 
+{% if error %}
+<div class="alert alert-danger">{{ error }}</div>
+{% endif %}
+{% set vals = submitted if submitted is defined else {'name_ru': dish.name_ru, 'name_en': dish.name_en or '', 'category': dish.category, 'default_price': dish.default_price, 'is_active': dish.is_active} %}
+
 <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label>Name (RU):</label>
-    <input type="text" name="name_ru" value="{{ dish.name_ru }}" required {% if is_demo %}disabled{% endif %}><br>
+    <input type="text" name="name_ru" value="{{ vals.name_ru }}" required {% if is_demo %}disabled{% endif %}><br>
     
     <label>Name (EN):</label>
-    <input type="text" name="name_en" value="{{ dish.name_en or '' }}" {% if is_demo %}disabled{% endif %}><br>
+    <input type="text" name="name_en" value="{{ vals.name_en }}" {% if is_demo %}disabled{% endif %}><br>
     
     <label>Category:</label>
     <select name="category" {% if is_demo %}disabled{% endif %}>
         {% for value, label in categories %}
-        <option value="{{ value }}" {% if dish.category == value %}selected{% endif %}>{{ label }}</option>
+        <option value="{{ value }}" {% if vals.category == value %}selected{% endif %}>{{ label }}</option>
         {% endfor %}
     </select><br>
     
     <label>Default Price (RUB):</label>
-    <input type="number" name="default_price" value="{{ dish.default_price }}" required {% if is_demo %}disabled{% endif %}><br>
+    <input type="number" name="default_price" value="{{ vals.default_price }}" required {% if is_demo %}disabled{% endif %}><br>
     
     <label>
-        <input type="checkbox" name="is_active" {% if dish.is_active %}checked{% endif %} {% if is_demo %}disabled{% endif %}>
+        <input type="checkbox" name="is_active" {% if vals.is_active %}checked{% endif %} {% if is_demo %}disabled{% endif %}>
         Active (show in menu selection)
     </label><br>
     

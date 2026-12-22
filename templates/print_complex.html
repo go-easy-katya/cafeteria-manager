@@ -82,16 +82,16 @@
     ] %}
 
     {% for cat_code, cat_title in sections %}
+    {% if items_by_category[cat_code] %}
     <div class="section">
         <div class="section-header">
             {{ cat_title }}{% if cat_code != 'drink' %} :{% endif %}
         </div>
-        {% if items_by_category[cat_code] %}
-            {% for item in items_by_category[cat_code] %}
+        {% for item in items_by_category[cat_code] %}
             <div class="item">{{ item.name_ru }}</div>
-            {% endfor %}
-        {% endif %}
+        {% endfor %}
     </div>
+    {% endif %}
     {% endfor %}
 
     <p class="no-print" style="margin-top: 20px; text-align: center;">

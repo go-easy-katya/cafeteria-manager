@@ -65,7 +65,7 @@
                 <div class="two-column">
                 {% for item in items_by_category[cat_code] %}
                     <div class="menu-item">
-                        <span class="item-name">{{ item.dish.name_ru }}</span>
+                        <span class="item-name">{{ item.name_ru or item.dish.name_ru }}</span>
                         <span class="item-price">{{ item.price_rub }} р</span>
                     </div>
                 {% endfor %}
@@ -75,7 +75,7 @@
                 <div class="single-column">
                 {% for item in items_by_category[cat_code] %}
                     <div class="menu-item">
-                        <span class="item-name">{{ item.dish.name_ru }}</span>
+                        <span class="item-name">{{ item.name_ru or item.dish.name_ru }}</span>
                         <span class="item-price">{{ item.price_rub }} р</span>
                     </div>
                 {% endfor %}

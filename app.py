@@ -4,9 +4,10 @@ from werkzeug.security import check_password_hash
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
 from dotenv import load_dotenv
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from sqlalchemy import and_
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
 load_dotenv()
@@ -21,6 +22,7 @@ app = Flask(__name__)
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL') or 'sqlite:///cafe.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SECRET_KEY'] = require_env('SECRET_KEY')
+app.config['APP_TIMEZONE'] = os.environ.get('APP_TIMEZONE') or 'Europe/Moscow'
 
 csrf = CSRFProtect(app)
 db = SQLAlchemy(app)
@@ -34,6 +36,51 @@ CATEGORIES = [
     ('DRINK', 'Напиток'),
     ('OTHER', 'Прочее')
 ]
+
+def today(now=None):
+    """Current date in the configured time zone (Europe/Moscow by default)."""
+    tz_name = app.config.get('APP_TIMEZONE') or 'Europe/Moscow'
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise RuntimeError(f"Invalid APP_TIMEZONE: {tz_name!r}") from exc
+    moment = now or datetime.now(timezone.utc)
+    return moment.astimezone(tz).date()
+
+
+def parse_positive_int(value):
+    """Return a positive int, or None for blank/text/non-positive input."""
+    if value is None:
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def parse_nonnegative_int(value):
+    """Return a non-negative int, or None for blank/text/negative input."""
+    if value is None:
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def parse_form_date(value):
+    """Parse YYYY-MM-DD, returning None on blank/invalid input."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value).strip(), '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+VALID_CATEGORIES = {code for code, _label in CATEGORIES}
 
 CATEGORY_RU = {
     'SALAD': 'САЛАТЫ',
@@ -65,6 +112,11 @@ class MenuItem(db.Model):
     category = db.Column(db.String(20), nullable=False)
     price_rub = db.Column(db.Integer, nullable=False)
     position = db.Column(db.Integer, default=0)
+    # Snapshot of the dish name when the menu was saved, so later renames
+    # do not rewrite old menus. Nullable for rows predating the migration
+    # (run migrate_menu_item_names.py on existing databases).
+    name_ru = db.Column(db.String(100))
+    name_en = db.Column(db.String(100))
     dish = db.relationship('Dish')
 
 class ComplexLunchItem(db.Model):
@@ -236,24 +288,22 @@ def checklist():
         date_str = request.args.get('date')
     
     if not date_str:
-        date_str = date.today().isoformat()
-    
-    try:
-        current_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-    except ValueError:
-        current_date = date.today()
+        date_str = today().isoformat()
 
-    # Ensure records exist for all active items on this date
-    get_or_create_daily_checklist(current_date)
+    current_date = parse_form_date(date_str)
+    if current_date is None:
+        return "Invalid date format. Use YYYY-MM-DD", 400
 
     if request.method == 'POST':
-        # Update ticks for this date
-        for key, value in request.form.items():
-            if key.startswith('item_'):
-                item_id = int(key.split('_')[1])
-                daily = DailyChecklist.query.filter_by(date=current_date, checklist_item_id=item_id).first()
-                if daily:
-                    daily.is_completed = (value == 'on')
+        # Only a POST (an explicit save) may create rows. Records for all
+        # active items are ensured, then every item's tick is set from the
+        # submitted checkboxes (an unticked box means not completed).
+        get_or_create_daily_checklist(current_date)
+        active_items = ChecklistItem.query.filter_by(is_active=True).all()
+        for item in active_items:
+            daily = DailyChecklist.query.filter_by(date=current_date, checklist_item_id=item.id).first()
+            if daily:
+                daily.is_completed = f'item_{item.id}' in request.form
         db.session.commit()
         # Redirect to the same date (GET request) to avoid resubmission
         return redirect(url_for('checklist', date=current_date.isoformat()))
@@ -295,7 +345,10 @@ def manage_checklist():
 
     # Handle edit
     if request.method == 'POST' and 'edit_id' in request.form:
-        edit_id = int(request.form['edit_id'])
+        try:
+            edit_id = int(request.form['edit_id'])
+        except (TypeError, ValueError):
+            return "Invalid checklist item id.", 400
         new_text = request.form.get('edit_text', '').strip()
         item = ChecklistItem.query.get(edit_id)
         if item and new_text:
@@ -304,7 +357,10 @@ def manage_checklist():
 
     # Handle delete (soft delete)
     if request.method == 'POST' and 'delete_id' in request.form:
-        delete_id = int(request.form['delete_id'])
+        try:
+            delete_id = int(request.form['delete_id'])
+        except (TypeError, ValueError):
+            return "Invalid checklist item id.", 400
         item = ChecklistItem.query.get(delete_id)
         if item:
             item.is_active = False
@@ -312,7 +368,10 @@ def manage_checklist():
 
     # Handle reorder (move up/down)
     if request.method == 'POST' and 'move_id' in request.form:
-        move_id = int(request.form['move_id'])
+        try:
+            move_id = int(request.form['move_id'])
+        except (TypeError, ValueError):
+            return "Invalid checklist item id.", 400
         direction = request.form.get('direction')  # 'up' or 'down'
         item = ChecklistItem.query.get(move_id)
         if item and item.is_active:
@@ -416,7 +475,7 @@ def notes_list():
         notes_by_date[note.date] = note
     return render_template('notes.html', 
                            notes_by_date=notes_by_date, 
-                           today=date.today(),
+                           today=today(),
                            is_admin=is_admin())
 
 @app.route('/notes/date/<date_str>', methods=['GET', 'POST'])
@@ -443,8 +502,7 @@ def notes_by_date(date_str):
             db.session.commit()
             return redirect(url_for('notes_by_date', date_str=date_str))
         else:
-            # if empty content, ignore
-            pass
+            return "Note content must not be empty.", 400
 
     # For GET request or after POST redirect, show the note (read-only if worker)
     return render_template('note_form.html', 
@@ -461,9 +519,10 @@ def edit_note(note_id):
     note = Note.query.get_or_404(note_id)
     if request.method == 'POST':
         content = request.form.get('content', '').strip()
-        if content:
-            note.content = content
-            db.session.commit()
+        if not content:
+            return "Note content must not be empty.", 400
+        note.content = content
+        db.session.commit()
         return redirect(url_for('notes_by_date', date_str=note.date.isoformat()))
     return render_template('note_form.html', 
                            date=note.date, 
@@ -493,36 +552,125 @@ def search_notes():
                            is_admin=is_admin())
 
 # Helper functions
-def get_or_create_today_menu():
-    today = date.today()
-    daily_menu = DailyMenu.query.filter_by(date=today).first()
-    if not daily_menu:
-        daily_menu = DailyMenu(date=today)
-        db.session.add(daily_menu)
-        db.session.commit()
+def get_menu_for_date(menu_date):
+    """Existing menu for the date, or a transient unsaved one (GET must not write)."""
+    daily_menu = DailyMenu.query.filter_by(date=menu_date).first()
+    if daily_menu is None:
+        daily_menu = DailyMenu(date=menu_date)
     return daily_menu
 
-def get_or_create_today_complex():
-    today = date.today()
-    complex_menu = ComplexLunchMenu.query.filter_by(date=today).first()
-    if not complex_menu:
-        complex_menu = ComplexLunchMenu(date=today, fixed_price=420)
-        db.session.add(complex_menu)
-        db.session.commit()
+
+def get_complex_for_date(menu_date):
+    """Existing complex menu, or a transient unsaved one (GET must not write)."""
+    complex_menu = ComplexLunchMenu.query.filter_by(date=menu_date).first()
+    if complex_menu is None:
+        complex_menu = ComplexLunchMenu(date=menu_date, fixed_price=420)
     return complex_menu
+
+
+def menu_editor_dishes(daily_menu):
+    """Active dishes plus any inactive dish already on this menu.
+
+    Keeping inactive dishes selectable means re-saving a menu does not
+    silently drop them.
+    """
+    dishes = Dish.query.filter_by(is_active=True).order_by(Dish.category, Dish.name_ru).all()
+    seen = {dish.id for dish in dishes}
+    for item in daily_menu.items:
+        if item.dish and item.dish.id not in seen:
+            dishes.append(item.dish)
+            seen.add(item.dish.id)
+    dishes.sort(key=lambda d: (d.category, d.name_ru or ''))
+    return dishes
+
+
+def save_menu_selection(daily_menu, selected, menu_date):
+    """Replace the menu items with [(dish, price), ...]; caller validates first.
+
+    Menus dated in the past keep their saved name snapshots when re-saved;
+    today/future menus take the dish's current names.
+    """
+    preserve_snapshots = menu_date < today() and daily_menu.id is not None
+    old_snapshots = {}
+    for item in list(daily_menu.items):
+        if item.name_ru:
+            old_snapshots[item.dish_id] = (item.name_ru, item.name_en or '')
+        db.session.delete(item)
+    db.session.flush()
+    for dish, price in selected:
+        if preserve_snapshots and dish.id in old_snapshots:
+            snapshot_ru, snapshot_en = old_snapshots[dish.id]
+        else:
+            snapshot_ru, snapshot_en = dish.name_ru, dish.name_en or ''
+        db.session.add(MenuItem(
+            daily_menu_id=daily_menu.id,
+            dish_id=dish.id,
+            category=dish.category,
+            price_rub=price,
+            position=0,
+            name_ru=snapshot_ru,
+            name_en=snapshot_en,
+        ))
+    db.session.commit()
+
+
+def menu_editor_response(menu_date, template_name):
+    daily_menu = get_menu_for_date(menu_date)
+    dishes = menu_editor_dishes(daily_menu)
+
+    if request.method == 'POST':
+        selected = []
+        error = None
+        for dish in dishes:
+            if f'dish_{dish.id}' in request.form:
+                price = parse_positive_int(request.form.get(f'price_{dish.id}'))
+                if price is None:
+                    error = "Price must be a positive whole number."
+                    break
+                selected.append((dish, price))
+        if error:
+            # Re-render with the submitted ticks/prices preserved, no writes.
+            submitted_items = {}
+            for dish in dishes:
+                if f'dish_{dish.id}' in request.form:
+                    submitted_items[dish.id] = MenuItem(
+                        price_rub=request.form.get(f'price_{dish.id}', ''),
+                        name_ru=dish.name_ru, name_en=dish.name_en or '',
+                    )
+            return render_template(
+                template_name, daily_menu=daily_menu, dishes=dishes,
+                current_items=submitted_items, categories=CATEGORIES, error=error,
+            )
+        if daily_menu.id is None:
+            db.session.add(daily_menu)
+            db.session.flush()
+        save_menu_selection(daily_menu, selected, menu_date)
+        return redirect(url_for('dashboard'))
+
+    current_items = {item.dish_id: item for item in daily_menu.items}
+    return render_template(
+        template_name, daily_menu=daily_menu, dishes=dishes,
+        current_items=current_items, categories=CATEGORIES, error=None,
+    )
 
 # ---------- PROTECTED ROUTES (all require login) ----------
 @app.route('/')
 @login_required
 def dashboard():
-    today = date.today()
-    today_menu = DailyMenu.query.filter_by(date=today).first()
+    today_date = today()
+    today_menu = DailyMenu.query.filter_by(date=today_date).first()
     today_count = len(today_menu.items) if today_menu else 0
     recent_menus = DailyMenu.query.order_by(DailyMenu.date.desc()).limit(10).all()
-    
+    # Dates that have a complex lunch with at least one item (for print links).
+    complex_dates_with_items = {
+        row.date for row in db.session.query(ComplexLunchMenu.date)
+        .join(ComplexLunchItem)
+        .distinct().all()
+    }
+
     # Checklist completion for today
     total_active = ChecklistItem.query.filter_by(is_active=True).count()
-    completed_today = DailyChecklist.query.filter_by(date=today, is_completed=True).count() if total_active > 0 else 0
+    completed_today = DailyChecklist.query.filter_by(date=today_date, is_completed=True).count() if total_active > 0 else 0
     checklist_completion = int((completed_today / total_active) * 100) if total_active > 0 else 0
     
     # Low supplies count (insufficient)
@@ -531,61 +679,75 @@ def dashboard():
     # Pending manual reminders (not completed)
     pending_reminders = ManualReminder.query.filter_by(is_completed=False).count()
     
-    return render_template('dashboard.html', 
-                         today=today, 
-                         today_count=today_count, 
+    return render_template('dashboard.html',
+                         today=today_date,
+                         today_count=today_count,
                          recent_menus=recent_menus,
+                         complex_dates_with_items=complex_dates_with_items,
                          checklist_completion=checklist_completion,
                          low_supplies_count=low_supplies_count,
                          pending_reminders=pending_reminders)
 
+def find_duplicate_dish(name_ru, exclude_id=None):
+    """Case-insensitive name check in Python (SQLite lower() misses Cyrillic)."""
+    target = name_ru.strip().casefold()
+    for dish in Dish.query.all():
+        if exclude_id is not None and dish.id == exclude_id:
+            continue
+        if (dish.name_ru or '').strip().casefold() == target:
+            return dish
+    return None
+
+
+def validate_dish_form(form, exclude_id=None):
+    """Return (values, error). Values keep the raw submitted text for re-render."""
+    values = {
+        'name_ru': form.get('name_ru') or '',
+        'name_en': form.get('name_en') or '',
+        'category': form.get('category') or '',
+        'default_price': form.get('default_price') or '',
+        'is_active': 'is_active' in form,
+    }
+    name_ru = values['name_ru'].strip()
+    if not name_ru:
+        return values, "Name (RU) is required."
+    if values['category'] not in VALID_CATEGORIES:
+        return values, "Please choose a valid category."
+    price = parse_positive_int(values['default_price'])
+    if price is None:
+        return values, "Default price must be a positive whole number."
+    if find_duplicate_dish(name_ru, exclude_id=exclude_id):
+        return values, f"A dish named '{name_ru}' already exists."
+    values.update(name_ru=name_ru, name_en=values['name_en'].strip(), price=price)
+    return values, None
+
+
 @app.route('/dishes', methods=['GET', 'POST'])
 @login_required
 def dishes():
+    values = {'name_ru': '', 'name_en': '', 'category': '', 'default_price': '', 'is_active': True}
+    error = None
     if request.method == 'POST':
-        name_ru = request.form.get('name_ru')
-        name_en = request.form.get('name_en')
-        category = request.form.get('category')
-        default_price = request.form.get('default_price')
-        if name_ru and category and default_price:
+        values, error = validate_dish_form(request.form)
+        if error is None:
             dish = Dish(
-                name_ru=name_ru,
-                name_en=name_en or '',
-                category=category,
-                default_price=int(default_price),
+                name_ru=values['name_ru'],
+                name_en=values['name_en'],
+                category=values['category'],
+                default_price=values['price'],
                 is_active=True
             )
             db.session.add(dish)
             db.session.commit()
+            return redirect(url_for('dishes'))
     all_dishes = Dish.query.order_by(Dish.category, Dish.name_ru).all()
-    return render_template('dishes.html', dishes=all_dishes, categories=CATEGORIES)
+    return render_template('dishes.html', dishes=all_dishes, categories=CATEGORIES,
+                           error=error, submitted=values)
 
 @app.route('/menu/today', methods=['GET', 'POST'])
 @login_required
 def edit_today_menu():
-    today = date.today()
-    daily_menu = get_or_create_today_menu()
-    all_dishes = Dish.query.filter_by(is_active=True).order_by(Dish.category, Dish.name_ru).all()
-    current_items = {item.dish_id: item for item in daily_menu.items}
-    if request.method == 'POST':
-        for item in daily_menu.items:
-            db.session.delete(item)
-        for dish in all_dishes:
-            checkbox_key = f'dish_{dish.id}'
-            if checkbox_key in request.form:
-                price_key = f'price_{dish.id}'
-                price = request.form.get(price_key, dish.default_price)
-                menu_item = MenuItem(
-                    daily_menu_id=daily_menu.id,
-                    dish_id=dish.id,
-                    category=dish.category,
-                    price_rub=int(price),
-                    position=0
-                )
-                db.session.add(menu_item)
-        db.session.commit()
-        return redirect(url_for('dashboard'))
-    return render_template('edit_menu.html', daily_menu=daily_menu, dishes=all_dishes, current_items=current_items, categories=CATEGORIES)
+    return menu_editor_response(today(), 'edit_menu.html')
 
 @app.route('/menu/<date>/print-main')
 @login_required
@@ -604,7 +766,7 @@ def print_menu(date):
             items_by_category[cat] = []
         items_by_category[cat].append(item)
     for cat in items_by_category:
-        items_by_category[cat].sort(key=lambda x: x.dish.name_ru)
+        items_by_category[cat].sort(key=lambda x: x.name_ru or x.dish.name_ru)
     return render_template('print_main.html', date=menu_date, items_by_category=items_by_category, category_ru=CATEGORY_RU)
 
 @app.route('/stats')
@@ -630,7 +792,7 @@ def price_history(dish_id):
 @login_required
 def edit_complex_today():
     # Redirect to the date‑specific editor using today's date
-    today_str = date.today().isoformat()  # YYYY-MM-DD
+    today_str = today().isoformat()  # YYYY-MM-DD
     return redirect(url_for('edit_complex_by_date', date=today_str))
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -656,36 +818,10 @@ def print_complex(date):
 @app.route('/menu/<date>/edit', methods=['GET', 'POST'])
 @login_required
 def edit_menu_by_date(date):
-    try:
-        menu_date = datetime.strptime(date, '%Y-%m-%d').date()
-    except ValueError:
+    menu_date = parse_form_date(date)
+    if menu_date is None:
         return "Invalid date format. Use YYYY-MM-DD", 400
-    daily_menu = DailyMenu.query.filter_by(date=menu_date).first()
-    if not daily_menu:
-        daily_menu = DailyMenu(date=menu_date)
-        db.session.add(daily_menu)
-        db.session.commit()
-    all_dishes = Dish.query.filter_by(is_active=True).order_by(Dish.category, Dish.name_ru).all()
-    current_items = {item.dish_id: item for item in daily_menu.items}
-    if request.method == 'POST':
-        for item in daily_menu.items:
-            db.session.delete(item)
-        for dish in all_dishes:
-            checkbox_key = f'dish_{dish.id}'
-            if checkbox_key in request.form:
-                price_key = f'price_{dish.id}'
-                price = request.form.get(price_key, dish.default_price)
-                menu_item = MenuItem(
-                    daily_menu_id=daily_menu.id,
-                    dish_id=dish.id,
-                    category=dish.category,
-                    price_rub=int(price),
-                    position=0
-                )
-                db.session.add(menu_item)
-        db.session.commit()
-        return redirect(url_for('dashboard'))
-    return render_template('edit_menu_by_date.html', daily_menu=daily_menu, dishes=all_dishes, current_items=current_items, categories=CATEGORIES)
+    return menu_editor_response(menu_date, 'edit_menu_by_date.html')
 
 # ---------- Bakery Inventory Routes ----------
 @app.route('/bakery', methods=['GET', 'POST'])
@@ -696,20 +832,25 @@ def bakery():
     else:
         date_str = request.args.get('date')
     if not date_str:
-        date_str = date.today().isoformat()
-    try:
-        current_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-    except ValueError:
-        current_date = date.today()
+        date_str = today().isoformat()
+    current_date = parse_form_date(date_str)
+    if current_date is None:
+        return "Invalid date format. Use YYYY-MM-DD", 400
 
     items = BakeryItem.query.order_by(BakeryItem.id).all()
 
     if request.method == 'POST':
+        # Validate every quantity before writing anything: blank, text or
+        # negative values are rejected (sold > bought is allowed).
+        quantities = {}
         for item in items:
-            bought_key = f'bought_{item.id}'
-            sold_key = f'sold_{item.id}'
-            pieces_bought = int(request.form.get(bought_key, 0))
-            pieces_sold = int(request.form.get(sold_key, 0))
+            bought = parse_nonnegative_int(request.form.get(f'bought_{item.id}'))
+            sold = parse_nonnegative_int(request.form.get(f'sold_{item.id}'))
+            if bought is None or sold is None:
+                return "Quantities must be whole numbers, zero or more.", 400
+            quantities[item.id] = (bought, sold)
+        for item in items:
+            pieces_bought, pieces_sold = quantities[item.id]
             record = DailyBakeryRecord.query.filter_by(date=current_date, item_id=item.id).first()
             if record:
                 record.pieces_bought = pieces_bought
@@ -736,17 +877,22 @@ def bakery():
         if record:
             pieces_bought = record.pieces_bought
             pieces_sold = record.pieces_sold
-            total_buy = pieces_bought * item.buying_price
-            total_sell = pieces_sold * item.selling_price
+            # Use the prices saved with the record, not today's master prices.
+            buying_price = record.buying_price_snapshot
+            selling_price = record.selling_price_snapshot
         else:
             pieces_bought = 0
             pieces_sold = 0
-            total_buy = 0
-            total_sell = 0
+            buying_price = item.buying_price
+            selling_price = item.selling_price
+        total_buy = pieces_bought * buying_price
+        total_sell = pieces_sold * selling_price
         table_data.append({
             'item': item,
             'pieces_bought': pieces_bought,
             'pieces_sold': pieces_sold,
+            'buying_price': buying_price,
+            'selling_price': selling_price,
             'total_buy': total_buy,
             'total_sell': total_sell,
             'pieces_left': pieces_bought - pieces_sold
@@ -771,20 +917,20 @@ def bakery():
 @app.route('/bakery/stats', methods=['GET'])
 @login_required
 def bakery_stats():
-    end_date = date.today()
+    end_date = today()
     start_date = end_date - timedelta(days=30)
     start_date_str = request.args.get('start_date')
     end_date_str = request.args.get('end_date')
     if start_date_str:
-        try:
-            start_date = datetime.strptime(start_date_str, '%Y-%m-%d').date()
-        except (TypeError, ValueError):
-            pass
+        parsed_start = parse_form_date(start_date_str)
+        if parsed_start is None:
+            return "Invalid start_date. Use YYYY-MM-DD.", 400
+        start_date = parsed_start
     if end_date_str:
-        try:
-            end_date = datetime.strptime(end_date_str, '%Y-%m-%d').date()
-        except (TypeError, ValueError):
-            pass
+        parsed_end = parse_form_date(end_date_str)
+        if parsed_end is None:
+            return "Invalid end_date. Use YYYY-MM-DD.", 400
+        end_date = parsed_end
 
     records = DailyBakeryRecord.query.filter(DailyBakeryRecord.date >= start_date,
                                               DailyBakeryRecord.date <= end_date).all()
@@ -870,12 +1016,16 @@ def edit_bakery_prices():
         return "Access denied. Only admin can edit master prices.", 403
     items = BakeryItem.query.order_by(BakeryItem.id).all()
     if request.method == 'POST':
+        # Validate all prices before changing any of them.
+        new_prices = {}
         for item in items:
-            new_bp = request.form.get(f'bp_{item.id}')
-            new_sp = request.form.get(f'sp_{item.id}')
-            if new_bp and new_sp:
-                item.buying_price = int(new_bp)
-                item.selling_price = int(new_sp)
+            bp = parse_nonnegative_int(request.form.get(f'bp_{item.id}'))
+            sp = parse_nonnegative_int(request.form.get(f'sp_{item.id}'))
+            if bp is None or sp is None:
+                return "Prices must be whole numbers, zero or more.", 400
+            new_prices[item.id] = (bp, sp)
+        for item in items:
+            item.buying_price, item.selling_price = new_prices[item.id]
         db.session.commit()
         return redirect(url_for('edit_bakery_prices'))
     return render_template('edit_bakery_prices.html', items=items)
@@ -885,11 +1035,10 @@ def edit_bakery_prices():
 def export_bakery_day():
     date_str = request.args.get('date')
     if not date_str:
-        date_str = date.today().isoformat()
-    try:
-        export_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-    except ValueError:
-        export_date = date.today()
+        date_str = today().isoformat()
+    export_date = parse_form_date(date_str)
+    if export_date is None:
+        return "Invalid date format. Use YYYY-MM-DD", 400
 
     records = DailyBakeryRecord.query.filter_by(date=export_date).all()
     items = {item.id: item for item in BakeryItem.query.all()}
@@ -935,17 +1084,12 @@ def export_bakery_day():
 @app.route('/complex/<date>/edit', methods=['GET', 'POST'])
 @login_required
 def edit_complex_by_date(date):
-    try:
-        menu_date = datetime.strptime(date, '%Y-%m-%d').date()
-    except ValueError:
+    menu_date = parse_form_date(date)
+    if menu_date is None:
         return "Invalid date format. Use YYYY-MM-DD", 400
 
-    # Get or create the ComplexLunchMenu for that date
-    complex_menu = ComplexLunchMenu.query.filter_by(date=menu_date).first()
-    if not complex_menu:
-        complex_menu = ComplexLunchMenu(date=menu_date, fixed_price=420)
-        db.session.add(complex_menu)
-        db.session.commit()
+    # Transient on GET (no row created until a valid POST saves it).
+    complex_menu = get_complex_for_date(menu_date)
 
     # Get the regular menu for this date (to provide dropdown choices)
     daily_menu = DailyMenu.query.filter_by(date=menu_date).first()
@@ -958,16 +1102,17 @@ def edit_complex_by_date(date):
     }
     if daily_menu:
         for item in daily_menu.items:
+            display_name = item.name_ru or item.dish.name_ru
             if item.category == 'SOUP':
-                regular_dishes_by_category['first'].append(item.dish.name_ru)
+                regular_dishes_by_category['first'].append(display_name)
             elif item.category == 'MAIN':
-                regular_dishes_by_category['second'].append(item.dish.name_ru)
+                regular_dishes_by_category['second'].append(display_name)
             elif item.category == 'GARNISH':
-                regular_dishes_by_category['garnish'].append(item.dish.name_ru)
+                regular_dishes_by_category['garnish'].append(display_name)
             elif item.category == 'SALAD':
-                regular_dishes_by_category['salad'].append(item.dish.name_ru)
+                regular_dishes_by_category['salad'].append(display_name)
             elif item.category == 'DRINK':
-                regular_dishes_by_category['drink'].append(item.dish.name_ru)
+                regular_dishes_by_category['drink'].append(display_name)
     # Remove duplicates and sort
     for cat in regular_dishes_by_category:
         regular_dishes_by_category[cat] = sorted(set(regular_dishes_by_category[cat]))
@@ -982,41 +1127,59 @@ def edit_complex_by_date(date):
     }
 
     if request.method == 'POST':
+        fixed_price = parse_positive_int(request.form.get('fixed_price'))
+        if fixed_price is None:
+            # Re-render with submitted selections preserved; nothing saved.
+            submitted_items = {}
+            for category in ['first', 'second', 'garnish', 'salad', 'drink']:
+                names = [n.strip() for n in request.form.getlist(f'{category}_select') + request.form.getlist(f'{category}_custom') if n.strip()]
+                submitted_items[category] = list(dict.fromkeys(names))
+            error_menu = ComplexLunchMenu(
+                date=menu_date,
+                fixed_price=request.form.get('fixed_price') or '',
+            )
+            return render_template('edit_complex_by_date.html',
+                                   complex_menu=error_menu,
+                                   regular_dishes=regular_dishes_by_category,
+                                   current_items=submitted_items,
+                                   error="Fixed price must be a positive whole number.")
+
+        if complex_menu.id is None:
+            db.session.add(complex_menu)
+            db.session.flush()
+
+        # Preserve any existing name_en for items kept under the same name.
+        preserved_en = {}
+        for item in ComplexLunchItem.query.filter_by(menu_id=complex_menu.id).all():
+            preserved_en.setdefault((item.category, item.name_ru), item.name_en or '')
+
         # Clear existing complex items
         ComplexLunchItem.query.filter_by(menu_id=complex_menu.id).delete()
 
         # Process each category
         for category in ['first', 'second', 'garnish', 'salad', 'drink']:
-            # Get selected items from dropdowns (list of names)
             selected_items = request.form.getlist(f'{category}_select')
-            # Get custom typed items
             custom_items = request.form.getlist(f'{category}_custom')
-            # Combine, filter empty, trim spaces
             all_items = [name.strip() for name in selected_items + custom_items if name.strip()]
-            # Remove duplicates while preserving order
-            unique_items = []
-            for name in all_items:
-                if name not in unique_items:
-                    unique_items.append(name)
-            # Save each as a ComplexLunchItem
+            unique_items = list(dict.fromkeys(all_items))
             for i, name in enumerate(unique_items):
-                item = ComplexLunchItem(
+                db.session.add(ComplexLunchItem(
                     menu_id=complex_menu.id,
                     category=category,
                     name_ru=name,
-                    name_en='',
+                    name_en=preserved_en.get((category, name), ''),
                     position=i
-                )
-                db.session.add(item)
+                ))
 
-        complex_menu.fixed_price = int(request.form.get('fixed_price', 420))
+        complex_menu.fixed_price = fixed_price
         db.session.commit()
         return redirect(url_for('dashboard'))
 
     return render_template('edit_complex_by_date.html',
                          complex_menu=complex_menu,
                          regular_dishes=regular_dishes_by_category,
-                         current_items=current_items)
+                         current_items=current_items,
+                         error=None)
 
 # ---------- Supplies Routes ----------
 @app.route('/supplies', methods=['GET', 'POST'])
@@ -1024,12 +1187,16 @@ def edit_complex_by_date(date):
 def supplies():
     if request.method == 'POST':
         # Toggle supply status
-        supply_id = request.form.get('supply_id')
+        try:
+            supply_id = int(request.form.get('supply_id'))
+        except (TypeError, ValueError):
+            return "Invalid supply id.", 400
         new_status = request.form.get('is_sufficient') == 'True'
         supply = SupplyItem.query.get(supply_id)
-        if supply:
-            supply.is_sufficient = new_status
-            db.session.commit()
+        if supply is None:
+            return "Supply not found.", 404
+        supply.is_sufficient = new_status
+        db.session.commit()
         return redirect(url_for('supplies'))
 
     supplies_list = SupplyItem.query.order_by(SupplyItem.name).all()
@@ -1039,10 +1206,11 @@ def supplies():
 @login_required
 def add_supply():
     name = request.form.get('name', '').strip()
-    if name:
-        new_supply = SupplyItem(name=name, is_sufficient=True)
-        db.session.add(new_supply)
-        db.session.commit()
+    if not name:
+        return "Supply name must not be empty.", 400
+    new_supply = SupplyItem(name=name, is_sufficient=True)
+    db.session.add(new_supply)
+    db.session.commit()
     return redirect(url_for('supplies'))
 
 @app.route('/supplies/delete/<int:supply_id>', methods=['POST'])
@@ -1064,19 +1232,19 @@ def reminders():
         due_date_str = request.form.get('due_date')
         due_date = None
         if due_date_str:
-            try:
-                due_date = datetime.strptime(due_date_str, '%Y-%m-%d').date()
-            except:
-                pass
-        if title:
-            reminder = ManualReminder(
-                title=title,
-                description=description,
-                due_date=due_date,
-                is_completed=False
-            )
-            db.session.add(reminder)
-            db.session.commit()
+            due_date = parse_form_date(due_date_str)
+            if due_date is None:
+                return "Invalid due date. Use YYYY-MM-DD.", 400
+        if not title:
+            return "Reminder title must not be empty.", 400
+        reminder = ManualReminder(
+            title=title,
+            description=description,
+            due_date=due_date,
+            is_completed=False
+        )
+        db.session.add(reminder)
+        db.session.commit()
         return redirect(url_for('reminders'))
 
     # Get incomplete manual reminders
@@ -1111,14 +1279,18 @@ def delete_reminder(reminder_id):
 def edit_dish(dish_id):
     dish = Dish.query.get_or_404(dish_id)
     if request.method == 'POST':
-        dish.name_ru = request.form.get('name_ru')
-        dish.name_en = request.form.get('name_en')
-        dish.category = request.form.get('category')
-        dish.default_price = int(request.form.get('default_price'))
-        dish.is_active = 'is_active' in request.form
+        values, error = validate_dish_form(request.form, exclude_id=dish.id)
+        if error is not None:
+            return render_template('edit_dish.html', dish=dish, categories=CATEGORIES,
+                                   error=error, submitted=values)
+        dish.name_ru = values['name_ru']
+        dish.name_en = values['name_en']
+        dish.category = values['category']
+        dish.default_price = values['price']
+        dish.is_active = values['is_active']
         db.session.commit()
         return redirect(url_for('dishes'))
-    return render_template('edit_dish.html', dish=dish, categories=CATEGORIES)
+    return render_template('edit_dish.html', dish=dish, categories=CATEGORIES, error=None)
 
 @app.route('/dishes/<int:dish_id>/delete', methods=['POST'])
 @login_required

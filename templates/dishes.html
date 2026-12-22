@@ -3,6 +3,10 @@
 {% block content %}
 <h1 class="mb-4">Manage Dishes</h1>
 
+{% if error %}
+<div class="alert alert-danger">{{ error }}</div>
+{% endif %}
+
 {% if not is_demo %}
 <div class="card mb-4">
     <div class="card-header">
@@ -14,23 +18,23 @@
             <div class="row g-3">
                 <div class="col-md-4">
                     <label class="form-label">Name (RU)</label>
-                    <input type="text" class="form-control" name="name_ru" required>
+                    <input type="text" class="form-control" name="name_ru" value="{{ submitted.name_ru if submitted else '' }}" required>
                 </div>
                 <div class="col-md-3">
                     <label class="form-label">Name (EN)</label>
-                    <input type="text" class="form-control" name="name_en">
+                    <input type="text" class="form-control" name="name_en" value="{{ submitted.name_en if submitted else '' }}">
                 </div>
                 <div class="col-md-3">
                     <label class="form-label">Category</label>
                     <select class="form-select" name="category">
                         {% for value, label in categories %}
-                        <option value="{{ value }}">{{ label }}</option>
+                        <option value="{{ value }}" {% if submitted and submitted.category == value %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>
                 </div>
                 <div class="col-md-2">
                     <label class="form-label">Default Price (RUB)</label>
-                    <input type="number" class="form-control" name="default_price" required>
+                    <input type="number" class="form-control" name="default_price" value="{{ submitted.default_price if submitted else '' }}" required>
                 </div>
             </div>
             <button type="submit" class="btn btn-primary mt-3">Add Dish</button>

@@ -91,8 +91,16 @@
                     <tr>
                         <td>{{ menu.date.strftime('%Y-%m-%d') }}</td>
                         <td>
+                            {% if menu.items %}
                             <a href="{{ url_for('print_menu', date=menu.date.isoformat()) }}" class="btn btn-sm btn-outline-primary">Print Main</a>
+                            {% else %}
+                            <button type="button" class="btn btn-sm btn-outline-primary" disabled>Print Main</button>
+                            {% endif %}
+                            {% if menu.date in complex_dates_with_items %}
                             <a href="{{ url_for('print_complex', date=menu.date.isoformat()) }}" class="btn btn-sm btn-outline-secondary">Print Complex</a>
+                            {% else %}
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled>Print Complex</button>
+                            {% endif %}
                         </td>
                     </tr>
                     {% endfor %}

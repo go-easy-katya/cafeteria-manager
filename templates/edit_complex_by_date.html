@@ -3,6 +3,10 @@
 {% block content %}
 <h1 class="mb-4">Edit Complex Lunch for {{ complex_menu.date.strftime('%Y-%m-%d') }}</h1>
 
+{% if error %}
+<div class="alert alert-danger">{{ error }}</div>
+{% endif %}
+
 <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="card mb-3">

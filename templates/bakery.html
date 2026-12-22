@@ -53,10 +53,10 @@
                     <tr data-item-id="{{ entry.item.id }}">
                         <td>{{ entry.item.name }}</td>
                         <td><input type="number" name="bought_{{ entry.item.id }}" value="{{ entry.pieces_bought }}" class="form-control bought" min="0" step="1" style="width:100px" {% if is_demo %}disabled{% endif %}></td>
-                        <td class="buying-price">{{ entry.item.buying_price }}</td>
+                        <td class="buying-price">{{ entry.buying_price }}</td>
                         <td class="total-buy">{{ entry.total_buy }}</td>
                         <td><input type="number" name="sold_{{ entry.item.id }}" value="{{ entry.pieces_sold }}" class="form-control sold" min="0" step="1" style="width:100px" {% if is_demo %}disabled{% endif %}></td>
-                        <td class="selling-price">{{ entry.item.selling_price }}</td>
+                        <td class="selling-price">{{ entry.selling_price }}</td>
                         <td class="total-sell">{{ entry.total_sell }}</td>
                         <td class="pieces-left">{{ entry.pieces_left }}</td>
                     </tr>

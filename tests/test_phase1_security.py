@@ -32,7 +32,11 @@ os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(
     _TEST_TMP_DIR.name, "test.db"
 ).replace("\\", "/")
 
-from app import app, db, BakeryItem, ChecklistItem, DailyBakeryRecord, Dish, Note  # noqa: E402
+from app import (  # noqa: E402
+    app, db, BakeryItem, ChecklistItem, ComplexLunchItem, ComplexLunchMenu,
+    DailyBakeryRecord, DailyChecklist, DailyMenu, Dish, MenuItem, Note,
+    SupplyItem, today,
+)
 
 app.config["TESTING"] = True
 
@@ -197,7 +201,7 @@ class WorkerAccessTests(unittest.TestCase):
             },
             page_url="/dishes",
         )
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 302)
         with app.app_context():
             self.assertIsNotNone(
                 Dish.query.filter_by(name_ru="Worker Test Dish Phase1").first()
@@ -212,10 +216,16 @@ class WorkerAccessTests(unittest.TestCase):
             else:
                 item_id = BakeryItem.query.filter_by(name="Worker Bakery Phase1").first().id
         today = date.today().isoformat()
+        with app.app_context():
+            all_ids = [i.id for i in BakeryItem.query.all()]
+        bakery_data = {"date": today}
+        for other_id in all_ids:
+            bakery_data[f"bought_{other_id}"] = "3" if other_id == item_id else "0"
+            bakery_data[f"sold_{other_id}"] = "5" if other_id == item_id else "0"
         response = post_with_csrf(
             self.client,
             "/bakery",
-            {"date": today, f"bought_{item_id}": "3", f"sold_{item_id}": "5"},
+            bakery_data,
             page_url="/bakery",
         )
         self.assertEqual(response.status_code, 302)
@@ -387,6 +397,455 @@ class FetchCsrfTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         with app.app_context():
             self.assertIsNone(Dish.query.get(dish_id))
+
+
+class Phase2FreshDatabaseTests(unittest.TestCase):
+    def test_fresh_empty_database_serves_login_and_dashboard(self):
+        fresh_dir = tempfile.mkdtemp()
+        fresh_db = os.path.join(fresh_dir, "fresh.db").replace("\\", "/")
+        env = os.environ.copy()
+        env["DATABASE_URL"] = "sqlite:///" + fresh_db
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        script = (
+            "import app as m;"
+            "from sqlalchemy import inspect;"
+            "ctx = m.app.app_context(); ctx.push();"
+            "tables = set(inspect(m.db.engine).get_table_names());"
+            "expected = {'dish','daily_menu','menu_item','complex_lunch_menu',"
+            "'complex_lunch_item','supply_item','manual_reminder','note',"
+            "'checklist_item','daily_checklist','bakery_item','daily_bakery_record'};"
+            "assert expected <= tables, tables;"
+            "c = m.app.test_client();"
+            "assert c.get('/login').status_code == 200;"
+            "assert c.get('/').status_code == 302;"
+            "print('FRESH_OK')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, env=env, cwd=fresh_dir,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("FRESH_OK", result.stdout)
+
+
+class Phase2TimezoneTests(unittest.TestCase):
+    def test_today_uses_configured_timezone(self):
+        from datetime import datetime as dt, timezone as tz
+        moment = dt(2026, 1, 1, 2, 0, tzinfo=tz.utc)
+        original = app.config.get("APP_TIMEZONE")
+        try:
+            app.config["APP_TIMEZONE"] = "America/New_York"
+            self.assertEqual(today(now=moment), date(2025, 12, 31))
+            app.config["APP_TIMEZONE"] = "Europe/Moscow"
+            self.assertEqual(today(now=moment), date(2026, 1, 1))
+            app.config["APP_TIMEZONE"] = "No/Such_Zone"
+            with self.assertRaises(RuntimeError):
+                today(now=moment)
+        finally:
+            app.config["APP_TIMEZONE"] = original
+
+
+class Phase2GetDoesNotWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_get_editors_do_not_create_records(self):
+        with app.app_context():
+            daily_before = DailyMenu.query.count()
+            complex_before = ComplexLunchMenu.query.count()
+        self.assertEqual(self.client.get("/menu/2099-08-08/edit").status_code, 200)
+        self.assertEqual(self.client.get("/complex/2099-08-08/edit").status_code, 200)
+        self.assertEqual(self.client.get("/menu/today").status_code, 200)
+        with app.app_context():
+            self.assertEqual(DailyMenu.query.count(), daily_before)
+            self.assertEqual(ComplexLunchMenu.query.count(), complex_before)
+
+    def test_get_checklist_for_new_date_creates_no_rows(self):
+        future = "2099-10-10"
+        response = self.client.get(f"/checklist?date={future}")
+        self.assertEqual(response.status_code, 200)
+        with app.app_context():
+            target = date(2099, 10, 10)
+            self.assertEqual(DailyChecklist.query.filter_by(date=target).count(), 0)
+
+    def test_invalid_dates_rejected(self):
+        self.assertEqual(self.client.get("/checklist?date=garbage").status_code, 400)
+        self.assertEqual(self.client.get("/bakery?date=garbage").status_code, 400)
+        self.assertEqual(
+            self.client.get("/bakery/stats?start_date=garbage").status_code, 400
+        )
+        self.assertEqual(
+            self.client.get("/bakery/export_day?date=garbage").status_code, 400
+        )
+
+
+class Phase2DishValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_dish_validation_rejects_bad_input_and_keeps_values(self):
+        token = extract_csrf(self.client.get("/dishes"))
+        bad_posts = [
+            ({"name_ru": "", "category": "MAIN", "default_price": "100"}, "required"),
+            ({"name_ru": "Validation Dish A", "category": "MAIN", "default_price": "abc"}, "positive"),
+            ({"name_ru": "Validation Dish B", "category": "MAIN", "default_price": "0"}, "positive"),
+            ({"name_ru": "Validation Dish C", "category": "MAIN", "default_price": "-5"}, "positive"),
+            ({"name_ru": "Validation Dish D", "category": "BOGUS", "default_price": "100"}, "valid category"),
+            ({"name_ru": "Validation Dish E", "category": "MAIN", "default_price": ""}, "positive"),
+        ]
+        for data, message in bad_posts:
+            response = self.client.post("/dishes", data={"csrf_token": token, **data})
+            self.assertEqual(response.status_code, 200, data)
+            body = response.get_data(as_text=True)
+            self.assertIn(message, body)
+            if data["name_ru"]:
+                self.assertIn(data["name_ru"], body)
+        with app.app_context():
+            for data, _msg in bad_posts:
+                if data["name_ru"]:
+                    self.assertIsNone(Dish.query.filter_by(name_ru=data["name_ru"]).first())
+
+    def test_duplicate_dish_rejected_case_insensitive_cyrillic(self):
+        with app.app_context():
+            if not Dish.query.filter_by(name_ru="Суп Дубликат Тест").first():
+                db.session.add(Dish(name_ru="Суп Дубликат Тест", name_en="",
+                                    category="SOUP", default_price=100, is_active=True))
+                db.session.commit()
+        token = extract_csrf(self.client.get("/dishes"))
+        response = self.client.post("/dishes", data={
+            "csrf_token": token, "name_ru": "суп дубликат тест",
+            "category": "SOUP", "default_price": "100",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("already exists", response.get_data(as_text=True))
+
+    def test_edit_dish_validation_keeps_stored_values(self):
+        with app.app_context():
+            dish = Dish.query.filter_by(name_ru="Validation Edit Dish").first()
+            if dish is None:
+                dish = Dish(name_ru="Validation Edit Dish", name_en="", category="MAIN",
+                            default_price=100, is_active=True)
+                db.session.add(dish)
+                db.session.commit()
+            dish_id = dish.id
+        token = extract_csrf(self.client.get(f"/dishes/{dish_id}/edit"))
+        response = self.client.post(f"/dishes/{dish_id}/edit", data={
+            "csrf_token": token, "name_ru": "Validation Edit Dish",
+            "category": "MAIN", "default_price": "-3", "is_active": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("positive whole number", response.get_data(as_text=True))
+        with app.app_context():
+            stored = db.session.get(Dish, dish_id)
+            self.assertEqual(stored.default_price, 100)
+
+
+class Phase2MenuSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def _make_dish(self, name_ru, name_en="", price=100):
+        with app.app_context():
+            dish = Dish.query.filter_by(name_ru=name_ru).first()
+            if dish is None:
+                dish = Dish(name_ru=name_ru, name_en=name_en, category="SOUP",
+                            default_price=price, is_active=True)
+                db.session.add(dish)
+                db.session.commit()
+            return dish.id
+
+    def test_menu_save_validation_blank_and_text_price(self):
+        dish_id = self._make_dish("Menu Validation Soup")
+        token = extract_csrf(self.client.get("/menu/2099-03-03/edit"))
+        for bad_price in ("", "abc", "0", "-10"):
+            response = self.client.post("/menu/2099-03-03/edit", data={
+                "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": bad_price,
+            })
+            self.assertEqual(response.status_code, 200, bad_price)
+            body = response.get_data(as_text=True)
+            self.assertIn("positive whole number", body)
+            self.assertIn("checked", body)
+        with app.app_context():
+            self.assertIsNone(DailyMenu.query.filter_by(date=date(2099, 3, 3)).first())
+
+    def test_rename_keeps_past_snapshot_future_uses_current(self):
+        dish_id = self._make_dish("Snapshot Soup", "Snapshot EN")
+        token = extract_csrf(self.client.get("/menu/2020-06-15/edit"))
+        saved = self.client.post("/menu/2020-06-15/edit", data={
+            "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": "100",
+        })
+        self.assertEqual(saved.status_code, 302)
+        with app.app_context():
+            db.session.get(Dish, dish_id).name_ru = "Renamed Soup"
+            db.session.commit()
+        body = self.client.get("/menu/2020-06-15/print-main").get_data(as_text=True)
+        self.assertIn("Snapshot Soup", body)
+        self.assertNotIn("Renamed Soup", body)
+        # Re-saving the past menu keeps the snapshot.
+        token = extract_csrf(self.client.get("/menu/2020-06-15/edit"))
+        resaved = self.client.post("/menu/2020-06-15/edit", data={
+            "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": "110",
+        })
+        self.assertEqual(resaved.status_code, 302)
+        body = self.client.get("/menu/2020-06-15/print-main").get_data(as_text=True)
+        self.assertIn("Snapshot Soup", body)
+        self.assertNotIn("Renamed Soup", body)
+        # A future menu takes the current dish name.
+        token = extract_csrf(self.client.get("/menu/2099-11-11/edit"))
+        saved = self.client.post("/menu/2099-11-11/edit", data={
+            "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": "100",
+        })
+        self.assertEqual(saved.status_code, 302)
+        body = self.client.get("/menu/2099-11-11/print-main").get_data(as_text=True)
+        self.assertIn("Renamed Soup", body)
+
+    def test_deactivated_dish_stays_on_menu_on_resave(self):
+        dish_id = self._make_dish("Leaving Soup")
+        token = extract_csrf(self.client.get("/menu/2099-05-05/edit"))
+        self.client.post("/menu/2099-05-05/edit", data={
+            "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": "100",
+        })
+        with app.app_context():
+            db.session.get(Dish, dish_id).is_active = False
+            db.session.commit()
+        body = self.client.get("/menu/2099-05-05/edit").get_data(as_text=True)
+        self.assertIn("Leaving Soup", body)
+        self.assertIn("Inactive", body)
+        token = extract_csrf(self.client.get("/menu/2099-05-05/edit"))
+        response = self.client.post("/menu/2099-05-05/edit", data={
+            "csrf_token": token, f"dish_{dish_id}": "on", f"price_{dish_id}": "100",
+        })
+        self.assertEqual(response.status_code, 302)
+        body = self.client.get("/menu/2099-05-05/print-main").get_data(as_text=True)
+        self.assertIn("Leaving Soup", body)
+
+
+class Phase2ComplexTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_complex_save_preserves_name_en_and_validates_price(self):
+        with app.app_context():
+            menu = ComplexLunchMenu.query.filter_by(date=date(2099, 7, 7)).first()
+            if menu is None:
+                menu = ComplexLunchMenu(date=date(2099, 7, 7), fixed_price=420)
+                db.session.add(menu)
+                db.session.flush()
+                db.session.add(ComplexLunchItem(
+                    menu_id=menu.id, category="first", name_ru="Keep Soup",
+                    name_en="Keep Soup EN", position=0))
+                db.session.commit()
+        token = extract_csrf(self.client.get("/complex/2099-07-07/edit"))
+        for bad_price in ("", "abc", "0", "-1"):
+            bad = self.client.post("/complex/2099-07-07/edit", data={
+                "csrf_token": token, "fixed_price": bad_price,
+                "first_custom": "Keep Soup",
+            })
+            self.assertEqual(bad.status_code, 200, bad_price)
+            self.assertIn("positive whole number", bad.get_data(as_text=True))
+            with app.app_context():
+                stored = ComplexLunchMenu.query.filter_by(date=date(2099, 7, 7)).first()
+                self.assertEqual(stored.fixed_price, 420)
+                self.assertEqual(len(stored.first_courses), 1)
+        saved = self.client.post("/complex/2099-07-07/edit", data={
+            "csrf_token": token, "fixed_price": "430",
+            "first_custom": "Keep Soup", "salad_custom": "New Salad",
+        })
+        self.assertEqual(saved.status_code, 302)
+        with app.app_context():
+            stored = ComplexLunchMenu.query.filter_by(date=date(2099, 7, 7)).first()
+            self.assertEqual(stored.fixed_price, 430)
+            self.assertEqual(stored.first_courses[0].name_en, "Keep Soup EN")
+
+    def test_complex_print_hides_empty_sections(self):
+        token = extract_csrf(self.client.get("/complex/2099-06-06/edit"))
+        response = self.client.post("/complex/2099-06-06/edit", data={
+            "csrf_token": token, "fixed_price": "420", "first_custom": "Only Soup Dish",
+        })
+        self.assertEqual(response.status_code, 302)
+        body = self.client.get("/complex/2099-06-06/print").get_data(as_text=True)
+        self.assertIn("Первое", body)
+        self.assertNotIn("Второе", body)
+        self.assertNotIn("Гарнир", body)
+        self.assertNotIn("Салат", body)
+        self.assertNotIn("Компот", body)
+
+
+class Phase2BakeryTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def _item(self, name, buy=10, sell=20):
+        with app.app_context():
+            item = BakeryItem.query.filter_by(name=name).first()
+            if item is None:
+                item = BakeryItem(name=name, buying_price=buy, selling_price=sell)
+                db.session.add(item)
+                db.session.commit()
+            return item.id
+
+    def test_blank_negative_and_text_quantities_rejected(self):
+        item_id = self._item("Validation Bakery Phase2")
+        target = date(2099, 12, 1)
+        token = extract_csrf(self.client.get("/bakery"))
+        for data in (
+            {"date": "2099-12-01", f"bought_{item_id}": "", f"sold_{item_id}": "1"},
+            {"date": "2099-12-01", f"bought_{item_id}": "-2", f"sold_{item_id}": "1"},
+            {"date": "2099-12-01", f"bought_{item_id}": "2", f"sold_{item_id}": "abc"},
+        ):
+            response = self.client.post(
+                "/bakery", data={"csrf_token": token, **data}
+            )
+            self.assertEqual(response.status_code, 400, data)
+        with app.app_context():
+            self.assertIsNone(
+                DailyBakeryRecord.query.filter_by(date=target, item_id=item_id).first()
+            )
+
+    def test_bakery_page_uses_price_snapshots_for_past_days(self):
+        item_id = self._item("Snapshot Bakery Phase2", buy=99, sell=111)
+        target = date(2020, 1, 2)
+        with app.app_context():
+            if not DailyBakeryRecord.query.filter_by(date=target, item_id=item_id).first():
+                db.session.add(DailyBakeryRecord(
+                    date=target, item_id=item_id, pieces_bought=3, pieces_sold=2,
+                    buying_price_snapshot=7, selling_price_snapshot=13))
+                db.session.commit()
+        body = self.client.get("/bakery?date=2020-01-02").get_data(as_text=True)
+        # Snapshot prices 7/13 and totals 21/26, not today's master prices.
+        self.assertIn(">7<", body)
+        self.assertIn(">13<", body)
+        self.assertIn(">21<", body)
+        self.assertIn(">26<", body)
+        self.assertNotIn(">99<", body)
+        self.assertNotIn(">111<", body)
+
+    def test_edit_bakery_prices_validates_all_or_nothing(self):
+        item_id = self._item("Prices Bakery Phase2", buy=10, sell=20)
+        token = extract_csrf(self.client.get("/bakery/edit_prices"))
+        response = self.client.post("/bakery/edit_prices", data={
+            "csrf_token": token, f"bp_{item_id}": "-1", f"sp_{item_id}": "25",
+        })
+        self.assertEqual(response.status_code, 400)
+        with app.app_context():
+            item = db.session.get(BakeryItem, item_id)
+            self.assertEqual(item.buying_price, 10)
+            self.assertEqual(item.selling_price, 20)
+
+
+class Phase2DashboardPrintLinkTests(unittest.TestCase):
+    def test_print_links_disabled_without_items(self):
+        client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+        target = today() + timedelta(days=1)
+        with app.app_context():
+            menu = DailyMenu.query.filter_by(date=target).first()
+            if menu is None:
+                menu = DailyMenu(date=target)
+                db.session.add(menu)
+                db.session.commit()
+            menu_id = menu.id
+        body = client.get("/").get_data(as_text=True)
+        self.assertNotIn(f'href="/menu/{target.isoformat()}/print-main"', body)
+        self.assertNotIn(f'href="/complex/{target.isoformat()}/print"', body)
+        self.assertIn("disabled", body)
+        with app.app_context():
+            dish = Dish.query.filter_by(name_ru="Print Link Dish").first()
+            if dish is None:
+                dish = Dish(name_ru="Print Link Dish", name_en="", category="MAIN",
+                            default_price=100, is_active=True)
+                db.session.add(dish)
+                db.session.flush()
+            if not MenuItem.query.filter_by(daily_menu_id=menu_id, dish_id=dish.id).first():
+                db.session.add(MenuItem(daily_menu_id=menu_id, dish_id=dish.id,
+                                        category="MAIN", price_rub=100,
+                                        name_ru=dish.name_ru, name_en=""))
+                db.session.commit()
+        body = client.get("/").get_data(as_text=True)
+        self.assertIn(f'href="/menu/{target.isoformat()}/print-main"', body)
+        self.assertNotIn(f'href="/complex/{target.isoformat()}/print"', body)
+
+
+class Phase2ChecklistAndMiscValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_checklist_tick_then_untick(self):
+        with app.app_context():
+            item = ChecklistItem.query.filter_by(text="Tick Test Phase2").first()
+            if item is None:
+                item = ChecklistItem(text="Tick Test Phase2", position=999, is_active=True)
+                db.session.add(item)
+                db.session.commit()
+            item_id = item.id
+        target = date(2099, 4, 4)
+        token = extract_csrf(self.client.get("/checklist?date=2099-04-04"))
+        response = self.client.post("/checklist", data={
+            "csrf_token": token, "checklist_date": "2099-04-04",
+            f"item_{item_id}": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        with app.app_context():
+            row = DailyChecklist.query.filter_by(date=target, checklist_item_id=item_id).first()
+            self.assertIsNotNone(row)
+            self.assertTrue(row.is_completed)
+        token = extract_csrf(self.client.get("/checklist?date=2099-04-04"))
+        response = self.client.post("/checklist", data={
+            "csrf_token": token, "checklist_date": "2099-04-04",
+        })
+        self.assertEqual(response.status_code, 302)
+        with app.app_context():
+            row = DailyChecklist.query.filter_by(date=target, checklist_item_id=item_id).first()
+            self.assertFalse(row.is_completed)
+
+    def test_reminder_invalid_due_date_and_supply_bad_id_rejected(self):
+        token = extract_csrf(self.client.get("/reminders"))
+        response = self.client.post("/reminders", data={
+            "csrf_token": token, "title": "Bad Date Reminder", "due_date": "garbage",
+        })
+        self.assertEqual(response.status_code, 400)
+        token = extract_csrf(self.client.get("/supplies"))
+        response = self.client.post("/supplies", data={
+            "csrf_token": token, "supply_id": "abc", "is_sufficient": "True",
+        })
+        self.assertEqual(response.status_code, 400)
+        response = self.client.post("/supplies/add", data={
+            "csrf_token": token, "name": "   ",
+        })
+        self.assertEqual(response.status_code, 400)
+
+
+class Phase2MigrationTests(unittest.TestCase):
+    def test_migration_fills_snapshots_backs_up_and_refuses_missing(self):
+        import sqlite3
+        from pathlib import Path
+        import migrate_menu_item_names as migration
+
+        db_path = Path(_TEST_TMP_DIR.name) / "old_schema.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE dish (id INTEGER PRIMARY KEY, name_ru VARCHAR(100), name_en VARCHAR(100))")
+        conn.execute("CREATE TABLE menu_item (id INTEGER PRIMARY KEY, daily_menu_id INTEGER, "
+                     "dish_id INTEGER, category VARCHAR(20), price_rub INTEGER, position INTEGER)")
+        conn.execute("INSERT INTO dish VALUES (1, 'Старое Название', 'Old Name')")
+        conn.execute("INSERT INTO menu_item VALUES (1, 1, 1, 'SOUP', 100, 0)")
+        conn.commit()
+        conn.close()
+
+        backup = migration.migrate(db_path)
+        self.assertTrue(backup.is_file())
+        conn = sqlite3.connect(db_path)
+        row = conn.execute("SELECT name_ru, name_en FROM menu_item WHERE id = 1").fetchone()
+        conn.close()
+        self.assertEqual(row, ("Старое Название", "Old Name"))
+
+        # Idempotent second run.
+        migration.migrate(db_path)
+        conn = sqlite3.connect(db_path)
+        self.assertEqual(conn.execute("SELECT name_ru FROM menu_item WHERE id = 1").fetchone(),
+                         ("Старое Название",))
+        conn.close()
+
+        with self.assertRaises(SystemExit):
+            migration.migrate(Path(_TEST_TMP_DIR.name) / "missing.db")
 
 
 if __name__ == "__main__":
