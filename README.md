@@ -1,42 +1,40 @@
-# Banana Leaf Cafeteria Manager
+# Cafeteria Menu Manager
 
-Flask app for the Banana Leaf cafeteria: daily menus (with search,
-collapsible categories, selected count, sticky Save and copy-previous-menu),
-complex lunch, checklist, notes, bakery inventory (stats and CSV export),
-supplies and reminders, with a dark/light theme and printable menu pages.
-Saved menus keep name snapshots, so renaming a dish does not rewrite
-already-printed history; today's date follows the configured time zone
-(`Europe/Moscow` by default).
+A Python/Flask web app for managing and displaying a cafeteria's daily menu, built to demonstrate vibe-coded development alongside solid app structure, data handling, and version control practices.
 
-## Demo login
+**Website:** https://karaxox.pythonanywhere.com
+(The website runs an earlier version of this code.)
 
-A public read-only demo account is available:
+## What it does
 
-- Username: `demo`
-- Password: `guestpass`
+- Digitizes a cafeteria's menu and lets management print a custom menu daily
+- Builds a fixed-price complex lunch menu
+- Keeps track of bakery items bought and sold, with statistics showing which ones make a profit or a loss
+- Exports bakery records as CSV files that open in Excel
+- Lets staff add, edit, and organize daily dish listings
+- Lets the admin keep daily notes of what has been done and what needs doing
+- Has a customizable checklist for employees to complete before closing
+- Tracks pending reminders and items that are low in supply
 
-The demo account can view every page (except the bakery CSV exports and the
-checklist template editor, which are blocked), but the server rejects all of
-its write requests and no Save/Add/Delete controls are shown.
+## My main goal
 
-## Configuration
+I created this because I was bored. My goal was to strengthen my understanding of web architecture and app development through a real-life problem. I used AI to vibe-code and implement my ideas, but the core skeleton was created by me.
 
-Accounts and the secret key come from environment variables (see
-`.env.example`); passwords are stored only as hashes. Never commit `.env`.
+## Tech stack
 
-- `SECRET_KEY` — required; the app refuses to start without it.
-- `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` — admin account.
-- `WORKER_USERNAME` / `WORKER_PASSWORD_HASH` — optional worker account;
-  set both to enable it, leave both unset to disable it.
-- `DEMO_USERNAME` / `DEMO_PASSWORD_HASH` — demo account (see above).
-- `DATABASE_URL` — optional; defaults to the SQLite file `cafe.db` in the
-  `instance/` folder.
-- `APP_TIMEZONE` — optional; defaults to `Europe/Moscow`.
+- **Backend:** Flask (Python)
+- **Database:** SQLite
+- **Frontend:** HTML, CSS, Bootstrap 5
+- **Authentication:** Flask-Login
+- **Deployment:** PythonAnywhere
 
-## Setup
+## Run it yourself
 
-1. Install dependencies: `pip install -r requirements.txt`
-2. Set the environment variables above (in `.env` or the host's environment).
-3. If you are reusing an older database, run
-   `python migrate_menu_item_names.py` once (it backs the database up first).
-4. Run: `python app.py`
+1. `pip install -r requirements.txt`
+2. Copy `.env.example` to `.env` and fill it in
+3. `python seed.py` (optional, loads a starter dish list)
+4. `python app.py`, then open http://localhost:5000
+
+For a view-only demo login, set the demo username to `demo` and use a hash of the password `guestpass`.
+
+See `DEPLOY.md` for updating a live site.
