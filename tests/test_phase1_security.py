@@ -848,5 +848,206 @@ class Phase2MigrationTests(unittest.TestCase):
             migration.migrate(Path(_TEST_TMP_DIR.name) / "missing.db")
 
 
+class Phase3MenuEditorUiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_menu_editor_search_collapse_sticky_and_enter_guard(self):
+        body = self.client.get("/menu/2099-11-11/edit").get_data(as_text=True)
+        self.assertIn('id="menu-search"', body)
+        self.assertIn('type="search"', body)
+        self.assertIn("data-search-text=", body)
+        self.assertIn('data-bs-toggle="collapse"', body)
+        self.assertIn('id="selected-count"', body)
+        self.assertIn("sticky-bottom", body)
+        self.assertIn("dish-checkbox", body)
+        self.assertIn("addEventListener('keydown'", body)
+        self.assertIn("event.preventDefault()", body)
+
+        demo = logged_in_client(DEMO_USERNAME, DEMO_PASSWORD)
+        demo_body = demo.get("/menu/2099-11-11/edit").get_data(as_text=True)
+        self.assertIn('id="selected-count"', demo_body)
+        self.assertNotIn("Save Menu for", demo_body)
+
+    def test_copy_previous_daily_menu_prefills_without_saving(self):
+        with app.app_context():
+            dish_a = Dish.query.filter_by(name_ru="Copy Dish A").first()
+            if dish_a is None:
+                dish_a = Dish(name_ru="Copy Dish A", name_en="", category="SOUP",
+                              default_price=100, is_active=True)
+                db.session.add(dish_a)
+                db.session.commit()
+            a_id = dish_a.id
+        token = extract_csrf(self.client.get("/menu/2019-01-10/edit"))
+        saved = self.client.post("/menu/2019-01-10/edit", data={
+            "csrf_token": token, f"dish_{a_id}": "on", f"price_{a_id}": "111",
+        })
+        self.assertEqual(saved.status_code, 302)
+
+        body = self.client.get("/menu/2019-01-20/edit").get_data(as_text=True)
+        self.assertIn("copy_from=2019-01-10", body)
+
+        copy_page = self.client.get("/menu/2019-01-20/edit?copy_from=2019-01-10")
+        body = copy_page.get_data(as_text=True)
+        self.assertIn("Copy Dish A", body)
+        self.assertIn('value="111"', body)
+        self.assertIn('name="copy_from" value="2019-01-10"', body)
+        with app.app_context():
+            self.assertIsNone(DailyMenu.query.filter_by(date=date(2019, 1, 20)).first())
+
+    def test_copy_previous_complex_prefills_without_saving(self):
+        token = extract_csrf(self.client.get("/complex/2019-02-05/edit"))
+        self.assertNotIn("Copy previous complex lunch",
+                         self.client.get("/complex/2019-02-05/edit").get_data(as_text=True))
+        saved = self.client.post("/complex/2019-02-10/edit", data={
+            "csrf_token": token, "fixed_price": "500", "first_custom": "Copy Soup X",
+        })
+        self.assertEqual(saved.status_code, 302)
+        with app.app_context():
+            source = ComplexLunchMenu.query.filter_by(date=date(2019, 2, 10)).one()
+            source.first_courses[0].name_en = "Copy Soup EN"
+            db.session.commit()
+
+        body = self.client.get("/complex/2019-02-20/edit").get_data(as_text=True)
+        self.assertIn("copy_from=2019-02-10", body)
+
+        copy_page = self.client.get("/complex/2019-02-20/edit?copy_from=2019-02-10")
+        body = copy_page.get_data(as_text=True)
+        self.assertIn("Copy Soup X", body)
+        self.assertIn('value="500"', body)
+        self.assertIn('name="copy_from" value="2019-02-10"', body)
+        with app.app_context():
+            self.assertIsNone(ComplexLunchMenu.query.filter_by(date=date(2019, 2, 20)).first())
+
+        token = extract_csrf(copy_page)
+        saved = self.client.post("/complex/2019-02-20/edit", data={
+            "csrf_token": token, "copy_from": "2019-02-10", "fixed_price": "510",
+            "first_custom": "Copy Soup X",
+        })
+        self.assertEqual(saved.status_code, 302)
+        with app.app_context():
+            stored = ComplexLunchMenu.query.filter_by(date=date(2019, 2, 20)).first()
+            self.assertEqual(stored.first_courses[0].name_en, "Copy Soup EN")
+
+
+class Phase3FlashAndLabelsTests(unittest.TestCase):
+    def setUp(self):
+        self.client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+
+    def test_flash_messages_and_category_labels(self):
+        token = extract_csrf(self.client.get("/dishes"))
+        added = self.client.post("/dishes", data={
+            "csrf_token": token, "name_ru": "Flash Soup", "name_en": "",
+            "category": "SOUP", "default_price": "100",
+        }, follow_redirects=True)
+        body = added.get_data(as_text=True)
+        self.assertIn("Dish added.", body)
+        self.assertIn("<td>Суп</td>", body)
+        self.assertNotIn("<td>SOUP</td>", body)
+        with app.app_context():
+            dish_id = Dish.query.filter_by(name_ru="Flash Soup").one().id
+
+        token = extract_csrf(self.client.get("/dishes"))
+        edited = self.client.post(f"/dishes/{dish_id}/edit", data={
+            "csrf_token": token, "name_ru": "Flash Soup", "name_en": "",
+            "category": "SOUP", "default_price": "120", "is_active": "on",
+        }, follow_redirects=True)
+        self.assertIn("Dish updated.", edited.get_data(as_text=True))
+
+        # Deleting a dish that appears in a menu is refused with an explanation.
+        with app.app_context():
+            menu = DailyMenu.query.filter_by(date=date(2099, 10, 10)).first()
+            if menu is None:
+                menu = DailyMenu(date=date(2099, 10, 10))
+                db.session.add(menu)
+                db.session.flush()
+                db.session.add(MenuItem(daily_menu_id=menu.id, dish_id=dish_id,
+                                        category="SOUP", price_rub=120,
+                                        name_ru="Flash Soup", name_en=""))
+                db.session.commit()
+        token = extract_csrf(self.client.get("/dishes"))
+        response = self.client.post(
+            f"/dishes/{dish_id}/delete", headers={"X-CSRFToken": token}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Cannot delete dish", response.get_data(as_text=True))
+
+    def test_supply_and_checklist_save_flashes(self):
+        token = extract_csrf(self.client.get("/supplies"))
+        added = self.client.post("/supplies/add", data={
+            "csrf_token": token, "name": "Flash Supply Phase3",
+        }, follow_redirects=True)
+        self.assertIn("Supply added.", added.get_data(as_text=True))
+
+        token = extract_csrf(self.client.get("/checklist"))
+        saved = self.client.post("/checklist", data={
+            "csrf_token": token, "checklist_date": today().isoformat(),
+        }, follow_redirects=True)
+        self.assertIn("Checklist saved.", saved.get_data(as_text=True))
+
+
+class Phase3NavAndRestyleTests(unittest.TestCase):
+    def test_nav_highlight_and_responsive_tables(self):
+        client = logged_in_client(ADMIN_USERNAME, ADMIN_PASSWORD)
+        stats_body = client.get("/stats").get_data(as_text=True)
+        self.assertIn("table-responsive", stats_body)
+        self.assertTrue(re.search(r'class="nav-link active"[^>]*href="/stats"', stats_body))
+        self.assertIn('action="/logout"', stats_body)
+        self.assertIn("Logout", stats_body)
+
+        with app.app_context():
+            dish = Dish.query.filter_by(name_ru="Restyle Dish").first()
+            if dish is None:
+                dish = Dish(name_ru="Restyle Dish", name_en="", category="MAIN",
+                            default_price=100, is_active=True)
+                db.session.add(dish)
+                db.session.flush()
+                menu = DailyMenu(date=date(2099, 10, 20))
+                db.session.add(menu)
+                db.session.flush()
+                db.session.add(MenuItem(daily_menu_id=menu.id, dish_id=dish.id,
+                                        category="MAIN", price_rub=100,
+                                        name_ru=dish.name_ru, name_en=""))
+                db.session.commit()
+            dish_id = dish.id
+        history_body = client.get(f"/dish/{dish_id}/price-history").get_data(as_text=True)
+        self.assertIn("table-responsive", history_body)
+        self.assertTrue(re.search(r'class="nav-link active"[^>]*href="/stats"', history_body))
+
+        edit_body = client.get(f"/dishes/{dish_id}/edit").get_data(as_text=True)
+        self.assertIn("form-control", edit_body)
+        self.assertIn("form-select", edit_body)
+
+
+class Phase3SeedAndTemplatesTests(unittest.TestCase):
+    def test_seed_parsing_and_import(self):
+        import seed
+        self.assertEqual(seed.parse_price("ЛОБИО 130p"), ("ЛОБИО", 130))
+        self.assertEqual(seed.parse_price("ЛОБИО 130р"), ("ЛОБИО", 130))
+        self.assertEqual(seed.parse_price("ЛОБИО"), (None, None))
+        self.assertEqual(seed.normalize_category("СУПЫ:"), "SOUP")
+        self.assertEqual(seed.normalize_category("ГАРНИРЫ"), "GARNISH")
+        self.assertIsNone(seed.normalize_category("ДЕСЕРТЫ"))
+
+        sample = Path(_TEST_TMP_DIR.name) / "seed_sample.txt"
+        sample.write_text(
+            "СУПЫ:\n\nSeed Test Soup Phase3 90p\nSeed Test Soup Phase3 90p\n",
+            encoding="utf-8",
+        )
+        seed.import_from_text_file(sample)
+        with app.app_context():
+            matches = Dish.query.filter_by(name_ru="Seed Test Soup Phase3").all()
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0].category, "SOUP")
+            self.assertEqual(matches[0].default_price, 90)
+
+    def test_every_template_except_base_is_referenced_by_a_route(self):
+        app_text = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+        for template in sorted((REPO_ROOT / "templates").glob("*.html")):
+            if template.name == "base.html":
+                continue
+            self.assertIn(template.name, app_text, template.name)
+
+
 if __name__ == "__main__":
     unittest.main()

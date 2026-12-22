@@ -1,8 +1,12 @@
 # Banana Leaf Cafeteria Manager
 
-Flask app for the Banana Leaf cafeteria: daily menus, complex lunch,
-checklist, notes, bakery inventory (stats and CSV export), supplies and
-reminders, with a dark/light theme and printable menu pages.
+Flask app for the Banana Leaf cafeteria: daily menus (with search,
+collapsible categories, selected count, sticky Save and copy-previous-menu),
+complex lunch, checklist, notes, bakery inventory (stats and CSV export),
+supplies and reminders, with a dark/light theme and printable menu pages.
+Saved menus keep name snapshots, so renaming a dish does not rewrite
+already-printed history; today's date follows the configured time zone
+(`Europe/Moscow` by default).
 
 ## Demo login
 

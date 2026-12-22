@@ -1,4 +1,4 @@
-from flask import Flask, abort, make_response, render_template, request, redirect, url_for
+from flask import Flask, abort, flash, make_response, render_template, request, redirect, url_for
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import check_password_hash
 from flask_sqlalchemy import SQLAlchemy
@@ -305,6 +305,7 @@ def checklist():
             if daily:
                 daily.is_completed = f'item_{item.id}' in request.form
         db.session.commit()
+        flash("Checklist saved.")
         # Redirect to the same date (GET request) to avoid resubmission
         return redirect(url_for('checklist', date=current_date.isoformat()))
 
@@ -342,6 +343,7 @@ def manage_checklist():
             item = ChecklistItem(text=new_text, position=max_pos + 1, is_active=True)
             db.session.add(item)
             db.session.commit()
+            flash("Checklist item added.")
 
     # Handle edit
     if request.method == 'POST' and 'edit_id' in request.form:
@@ -354,6 +356,7 @@ def manage_checklist():
         if item and new_text:
             item.text = new_text
             db.session.commit()
+            flash("Checklist item updated.")
 
     # Handle delete (soft delete)
     if request.method == 'POST' and 'delete_id' in request.form:
@@ -365,6 +368,7 @@ def manage_checklist():
         if item:
             item.is_active = False
             db.session.commit()
+            flash("Checklist item deleted.")
 
     # Handle reorder (move up/down)
     if request.method == 'POST' and 'move_id' in request.form:
@@ -413,6 +417,7 @@ def inject_role_flags():
     return {
         'is_demo': is_demo_user(),
         'role': getattr(current_user, 'role', None) if current_user.is_authenticated else None,
+        'category_labels': dict(CATEGORIES),
     }
 
 
@@ -500,6 +505,7 @@ def notes_by_date(date_str):
                 note = Note(date=target_date, content=content, created_by=current_user.username)
                 db.session.add(note)
             db.session.commit()
+            flash("Note saved.")
             return redirect(url_for('notes_by_date', date_str=date_str))
         else:
             return "Note content must not be empty.", 400
@@ -523,6 +529,7 @@ def edit_note(note_id):
             return "Note content must not be empty.", 400
         note.content = content
         db.session.commit()
+        flash("Note saved.")
         return redirect(url_for('notes_by_date', date_str=note.date.isoformat()))
     return render_template('note_form.html', 
                            date=note.date, 
@@ -537,6 +544,7 @@ def delete_note(note_id):
     note = Note.query.get_or_404(note_id)
     db.session.delete(note)
     db.session.commit()
+    flash("Note deleted.")
     return redirect(url_for('notes_list'))
 
 @app.route('/notes/search', methods=['GET'])
@@ -616,7 +624,26 @@ def save_menu_selection(daily_menu, selected, menu_date):
 
 def menu_editor_response(menu_date, template_name):
     daily_menu = get_menu_for_date(menu_date)
+
+    # Optional copy-from prefill (GET only prefills; nothing is saved).
+    copy_raw = request.form.get('copy_from') if request.method == 'POST' else request.args.get('copy_from')
+    copy_date = parse_form_date(copy_raw) if copy_raw else None
+    source_menu = DailyMenu.query.filter_by(date=copy_date).first() if copy_date else None
+    previous_menu = (
+        DailyMenu.query.join(MenuItem)
+        .filter(DailyMenu.date < menu_date)
+        .order_by(DailyMenu.date.desc()).first()
+    )
+    previous_menu_date = previous_menu.date if previous_menu else None
+
     dishes = menu_editor_dishes(daily_menu)
+    if source_menu is not None:
+        seen = {d.id for d in dishes}
+        for item in source_menu.items:
+            if item.dish and item.dish.id not in seen:
+                dishes.append(item.dish)
+                seen.add(item.dish.id)
+        dishes.sort(key=lambda d: (d.category, d.name_ru or ''))
 
     if request.method == 'POST':
         selected = []
@@ -640,17 +667,23 @@ def menu_editor_response(menu_date, template_name):
             return render_template(
                 template_name, daily_menu=daily_menu, dishes=dishes,
                 current_items=submitted_items, categories=CATEGORIES, error=error,
+                previous_menu_date=previous_menu_date,
+                copy_from=copy_date.isoformat() if copy_date else '',
             )
         if daily_menu.id is None:
             db.session.add(daily_menu)
             db.session.flush()
         save_menu_selection(daily_menu, selected, menu_date)
+        flash("Menu saved.")
         return redirect(url_for('dashboard'))
 
-    current_items = {item.dish_id: item for item in daily_menu.items}
+    prefill_menu = source_menu if source_menu is not None else daily_menu
+    current_items = {item.dish_id: item for item in prefill_menu.items}
     return render_template(
         template_name, daily_menu=daily_menu, dishes=dishes,
         current_items=current_items, categories=CATEGORIES, error=None,
+        previous_menu_date=previous_menu_date,
+        copy_from=copy_date.isoformat() if copy_date else '',
     )
 
 # ---------- PROTECTED ROUTES (all require login) ----------
@@ -739,6 +772,7 @@ def dishes():
             )
             db.session.add(dish)
             db.session.commit()
+            flash("Dish added.")
             return redirect(url_for('dishes'))
     all_dishes = Dish.query.order_by(Dish.category, Dish.name_ru).all()
     return render_template('dishes.html', dishes=all_dishes, categories=CATEGORIES,
@@ -866,6 +900,7 @@ def bakery():
                 )
                 db.session.add(record)
         db.session.commit()
+        flash("Bakery saved.")
         return redirect(url_for('bakery', date=current_date.isoformat()))
 
     records = {r.item_id: r for r in DailyBakeryRecord.query.filter_by(date=current_date).all()}
@@ -1027,6 +1062,7 @@ def edit_bakery_prices():
         for item in items:
             item.buying_price, item.selling_price = new_prices[item.id]
         db.session.commit()
+        flash("Bakery prices updated.")
         return redirect(url_for('edit_bakery_prices'))
     return render_template('edit_bakery_prices.html', items=items)
 
@@ -1091,6 +1127,17 @@ def edit_complex_by_date(date):
     # Transient on GET (no row created until a valid POST saves it).
     complex_menu = get_complex_for_date(menu_date)
 
+    # Optional copy-from prefill (GET only prefills; nothing is saved).
+    copy_raw = request.form.get('copy_from') if request.method == 'POST' else request.args.get('copy_from')
+    copy_date = parse_form_date(copy_raw) if copy_raw else None
+    source_menu = ComplexLunchMenu.query.filter_by(date=copy_date).first() if copy_date else None
+    previous_complex = (
+        ComplexLunchMenu.query.join(ComplexLunchItem)
+        .filter(ComplexLunchMenu.date < menu_date)
+        .order_by(ComplexLunchMenu.date.desc()).first()
+    )
+    previous_menu_date = previous_complex.date if previous_complex else None
+
     # Get the regular menu for this date (to provide dropdown choices)
     daily_menu = DailyMenu.query.filter_by(date=menu_date).first()
     regular_dishes_by_category = {
@@ -1117,14 +1164,18 @@ def edit_complex_by_date(date):
     for cat in regular_dishes_by_category:
         regular_dishes_by_category[cat] = sorted(set(regular_dishes_by_category[cat]))
 
-    # Current complex lunch items
+    # Current complex lunch items (or the copy-from source when prefilled).
+    prefill_menu = source_menu if (request.method == 'GET' and source_menu is not None) else complex_menu
     current_items = {
-        'first': [item.name_ru for item in complex_menu.first_courses],
-        'second': [item.name_ru for item in complex_menu.second_courses],
-        'garnish': [item.name_ru for item in complex_menu.garnishes],
-        'salad': [item.name_ru for item in complex_menu.salads],
-        'drink': [item.name_ru for item in complex_menu.drinks],
+        'first': [item.name_ru for item in prefill_menu.first_courses],
+        'second': [item.name_ru for item in prefill_menu.second_courses],
+        'garnish': [item.name_ru for item in prefill_menu.garnishes],
+        'salad': [item.name_ru for item in prefill_menu.salads],
+        'drink': [item.name_ru for item in prefill_menu.drinks],
     }
+    display_menu = complex_menu
+    if request.method == 'GET' and source_menu is not None:
+        display_menu = ComplexLunchMenu(date=menu_date, fixed_price=source_menu.fixed_price)
 
     if request.method == 'POST':
         fixed_price = parse_positive_int(request.form.get('fixed_price'))
@@ -1142,7 +1193,9 @@ def edit_complex_by_date(date):
                                    complex_menu=error_menu,
                                    regular_dishes=regular_dishes_by_category,
                                    current_items=submitted_items,
-                                   error="Fixed price must be a positive whole number.")
+                                   error="Fixed price must be a positive whole number.",
+                                   previous_menu_date=previous_menu_date,
+                                   copy_from=copy_date.isoformat() if copy_date else '')
 
         if complex_menu.id is None:
             db.session.add(complex_menu)
@@ -1152,6 +1205,10 @@ def edit_complex_by_date(date):
         preserved_en = {}
         for item in ComplexLunchItem.query.filter_by(menu_id=complex_menu.id).all():
             preserved_en.setdefault((item.category, item.name_ru), item.name_en or '')
+        # Items copied from another date keep that menu's name_en.
+        if source_menu is not None:
+            for item in ComplexLunchItem.query.filter_by(menu_id=source_menu.id).all():
+                preserved_en.setdefault((item.category, item.name_ru), item.name_en or '')
 
         # Clear existing complex items
         ComplexLunchItem.query.filter_by(menu_id=complex_menu.id).delete()
@@ -1173,13 +1230,16 @@ def edit_complex_by_date(date):
 
         complex_menu.fixed_price = fixed_price
         db.session.commit()
+        flash("Complex lunch saved.")
         return redirect(url_for('dashboard'))
 
     return render_template('edit_complex_by_date.html',
-                         complex_menu=complex_menu,
+                         complex_menu=display_menu,
                          regular_dishes=regular_dishes_by_category,
                          current_items=current_items,
-                         error=None)
+                         error=None,
+                         previous_menu_date=previous_menu_date,
+                         copy_from=copy_date.isoformat() if copy_date else '')
 
 # ---------- Supplies Routes ----------
 @app.route('/supplies', methods=['GET', 'POST'])
@@ -1197,6 +1257,7 @@ def supplies():
             return "Supply not found.", 404
         supply.is_sufficient = new_status
         db.session.commit()
+        flash("Supply updated.")
         return redirect(url_for('supplies'))
 
     supplies_list = SupplyItem.query.order_by(SupplyItem.name).all()
@@ -1211,6 +1272,7 @@ def add_supply():
     new_supply = SupplyItem(name=name, is_sufficient=True)
     db.session.add(new_supply)
     db.session.commit()
+    flash("Supply added.")
     return redirect(url_for('supplies'))
 
 @app.route('/supplies/delete/<int:supply_id>', methods=['POST'])
@@ -1219,6 +1281,7 @@ def delete_supply(supply_id):
     supply = SupplyItem.query.get_or_404(supply_id)
     db.session.delete(supply)
     db.session.commit()
+    flash("Supply deleted.")
     return redirect(url_for('supplies'))
 
 # ---------- Reminders Routes ----------
@@ -1245,6 +1308,7 @@ def reminders():
         )
         db.session.add(reminder)
         db.session.commit()
+        flash("Reminder added.")
         return redirect(url_for('reminders'))
 
     # Get incomplete manual reminders
@@ -1265,6 +1329,7 @@ def complete_reminder(reminder_id):
     reminder = ManualReminder.query.get_or_404(reminder_id)
     reminder.is_completed = True
     db.session.commit()
+    flash("Reminder completed.")
     return redirect(url_for('reminders'))
 
 @app.route('/reminders/delete/<int:reminder_id>', methods=['POST'])
@@ -1273,6 +1338,7 @@ def delete_reminder(reminder_id):
     reminder = ManualReminder.query.get_or_404(reminder_id)
     db.session.delete(reminder)
     db.session.commit()
+    flash("Reminder deleted.")
     return redirect(url_for('reminders'))
 @app.route('/dishes/<int:dish_id>/edit', methods=['GET', 'POST'])
 @login_required
@@ -1289,6 +1355,7 @@ def edit_dish(dish_id):
         dish.default_price = values['price']
         dish.is_active = values['is_active']
         db.session.commit()
+        flash("Dish updated.")
         return redirect(url_for('dishes'))
     return render_template('edit_dish.html', dish=dish, categories=CATEGORIES, error=None)
 
@@ -1301,6 +1368,7 @@ def delete_dish(dish_id):
         return "Cannot delete dish because it appears in some menus. You can edit it and set 'Active' to false instead.", 400
     db.session.delete(dish)
     db.session.commit()
+    flash("Dish deleted.")
     return redirect(url_for('dishes'))
 
 with app.app_context():

@@ -58,7 +58,7 @@
                     <td>{{ dish.id }}</td>
                     <td>{{ dish.name_ru }}</td>
                     <td>{{ dish.name_en or '-' }}</td>
-                    <td>{{ dish.category }}</td>
+                    <td>{{ category_labels.get(dish.category, dish.category) }}</td>
                     <td>{{ dish.default_price }} р</td>
                     <td>
                         {% if not is_demo %}

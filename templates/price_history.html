@@ -4,7 +4,8 @@
 <h1>Price History: {{ dish.name_ru }} {% if dish.name_en %}({{ dish.name_en }}){% endif %}</h1>
 
 {% if history %}
-<table>
+<div class="table-responsive">
+<table class="table table-striped">
     <thead>
         <tr><th>Date</th><th>Price (RUB)</th><th>Menu Link</th></tr>
     </thead>
@@ -18,6 +19,7 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 {% else %}
 <p>This dish has never been on any menu.</p>
 {% endif %}

@@ -7,8 +7,21 @@
 <div class="alert alert-danger">{{ error }}</div>
 {% endif %}
 
+{% if not is_demo %}
+<div class="mb-3">
+    {% if previous_menu_date %}
+    <a href="?copy_from={{ previous_menu_date.isoformat() }}" class="btn btn-outline-secondary btn-sm">Copy previous complex lunch ({{ previous_menu_date.strftime('%Y-%m-%d') }})</a>
+    {% endif %}
+    <form method="GET" class="d-inline-flex gap-2">
+        <input type="date" name="copy_from" class="form-control form-control-sm" value="{{ copy_from }}">
+        <button type="submit" class="btn btn-outline-secondary btn-sm">Copy from date</button>
+    </form>
+</div>
+{% endif %}
+
 <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% if copy_from %}<input type="hidden" name="copy_from" value="{{ copy_from }}">{% endif %}
     <div class="card mb-3">
         <div class="card-body">
             <label class="form-label fw-bold">Fixed Price (RUB)</label>

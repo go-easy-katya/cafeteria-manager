@@ -11,20 +11,20 @@
 <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label>Name (RU):</label>
-    <input type="text" name="name_ru" value="{{ vals.name_ru }}" required {% if is_demo %}disabled{% endif %}><br>
+    <input type="text" class="form-control" name="name_ru" value="{{ vals.name_ru }}" required {% if is_demo %}disabled{% endif %}><br>
     
     <label>Name (EN):</label>
-    <input type="text" name="name_en" value="{{ vals.name_en }}" {% if is_demo %}disabled{% endif %}><br>
+    <input type="text" class="form-control" name="name_en" value="{{ vals.name_en }}" {% if is_demo %}disabled{% endif %}><br>
     
     <label>Category:</label>
-    <select name="category" {% if is_demo %}disabled{% endif %}>
+    <select class="form-select" name="category" {% if is_demo %}disabled{% endif %}>
         {% for value, label in categories %}
         <option value="{{ value }}" {% if vals.category == value %}selected{% endif %}>{{ label }}</option>
         {% endfor %}
     </select><br>
     
     <label>Default Price (RUB):</label>
-    <input type="number" name="default_price" value="{{ vals.default_price }}" required {% if is_demo %}disabled{% endif %}><br>
+    <input type="number" class="form-control" name="default_price" value="{{ vals.default_price }}" required {% if is_demo %}disabled{% endif %}><br>
     
     <label>
         <input type="checkbox" name="is_active" {% if vals.is_active %}checked{% endif %} {% if is_demo %}disabled{% endif %}>

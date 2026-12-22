@@ -5,7 +5,8 @@
 
 <h2>Dish Frequency (how many menus each dish appears in)</h2>
 {% if dish_counts %}
-<table>
+<div class="table-responsive">
+<table class="table table-striped">
     <thead>
         <tr><th>Dish (RU)</th><th>Dish (EN)</th><th>Appeared in Menus</th><th>Actions</th></tr>
     </thead>
@@ -20,6 +21,7 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 {% else %}
 <p>No dishes or menus yet.</p>
 {% endif %}

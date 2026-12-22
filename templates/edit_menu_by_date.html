@@ -7,21 +7,43 @@
 <div class="alert alert-danger">{{ error }}</div>
 {% endif %}
 
+<div class="row g-3 mb-3">
+    <div class="col-md-4">
+        <input type="search" id="menu-search" class="form-control" placeholder="Search dishes...">
+    </div>
+    <div class="col-md-4">
+        <p class="mb-0 align-self-center"><span id="selected-count">{{ current_items|length }}</span> selected</p>
+    </div>
+    <div class="col-md-4 text-md-end">
+        {% if previous_menu_date %}
+        <a href="?copy_from={{ previous_menu_date.isoformat() }}" class="btn btn-outline-secondary btn-sm">Copy previous menu ({{ previous_menu_date.strftime('%Y-%m-%d') }})</a>
+        {% endif %}
+        <form method="GET" class="d-inline-flex gap-2">
+            <input type="date" name="copy_from" class="form-control form-control-sm" value="{{ copy_from }}">
+            <button type="submit" class="btn btn-outline-secondary btn-sm">Copy from date</button>
+        </form>
+    </div>
+</div>
+
 <form method="POST">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% if copy_from %}<input type="hidden" name="copy_from" value="{{ copy_from }}">{% endif %}
     {% for cat_value, cat_label in categories %}
     {% set category_dishes = dishes|selectattr('category', 'equalto', cat_value)|list %}
     {% if category_dishes %}
     <div class="card mb-4">
         <div class="card-header bg-light">
-            <h5 class="mb-0">{{ cat_label }}</h5>
+            <button type="button" class="btn btn-link text-dark text-decoration-none p-0" data-bs-toggle="collapse" data-bs-target="#cat-{{ cat_value }}" aria-expanded="true">
+                <h5 class="mb-0 d-inline">{{ cat_label }}</h5>
+            </button>
         </div>
+        <div class="collapse show" id="cat-{{ cat_value }}">
         <div class="card-body">
             {% for dish in category_dishes %}
-            <div class="row mb-2 align-items-center">
+            <div class="row mb-2 align-items-center dish-row" data-search-text="{{ dish.name_ru|lower }}{% if dish.name_en %} {{ dish.name_en|lower }}{% endif %}">
                 <div class="col-md-5">
                     <div class="form-check">
-                        <input class="form-check-input" type="checkbox" name="dish_{{ dish.id }}" id="dish_{{ dish.id }}" {% if dish.id in current_items %}checked{% endif %} {% if is_demo %}disabled{% endif %}>
+                        <input class="form-check-input dish-checkbox" type="checkbox" name="dish_{{ dish.id }}" id="dish_{{ dish.id }}" {% if dish.id in current_items %}checked{% endif %} {% if is_demo %}disabled{% endif %}>
                         <label class="form-check-label" for="dish_{{ dish.id }}">
                             {{ dish.name_ru }} {% if dish.name_en %}({{ dish.name_en }}){% endif %} {% if not dish.is_active %}<span class="badge bg-secondary">Inactive</span>{% endif %}
                         </label>
@@ -34,15 +56,44 @@
             </div>
             {% endfor %}
         </div>
+        </div>
     </div>
     {% endif %}
     {% endfor %}
     
-    <div class="mt-3">
+    <div class="mt-3 sticky-bottom py-2">
         {% if not is_demo %}
         <button type="submit" class="btn btn-primary">Save Menu for {{ daily_menu.date.strftime('%Y-%m-%d') }}</button>
         {% endif %}
         <a href="{{ url_for('dashboard') }}" class="btn btn-secondary">Cancel</a>
     </div>
 </form>
+<script>
+(function () {
+    var search = document.getElementById('menu-search');
+    var count = document.getElementById('selected-count');
+    function updateCount() {
+        if (count) {
+            count.textContent = document.querySelectorAll('.dish-checkbox:checked').length;
+        }
+    }
+    if (search) {
+        search.addEventListener('input', function () {
+            var q = search.value.trim().toLowerCase();
+            document.querySelectorAll('.dish-row').forEach(function (row) {
+                row.style.display = (!q || row.dataset.searchText.indexOf(q) !== -1) ? '' : 'none';
+            });
+        });
+        search.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+            }
+        });
+    }
+    document.querySelectorAll('.dish-checkbox').forEach(function (cb) {
+        cb.addEventListener('change', updateCount);
+    });
+    updateCount();
+})();
+</script>
 {% endblock %}

@@ -1,14 +1,20 @@
 import re
+import sys
+from pathlib import Path
 from app import db, Dish, app
+
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
+
+BASE_DIR = Path(__file__).resolve().parent
+DISHES_FILE = BASE_DIR / 'dishes_list.txt'
 
 def parse_price(name_line):
     """Extract name and price from a line like 'ЛОБИО 130p' or 'ЛОБИО 130р'"""
     line = name_line.strip()
-    # Match digits followed by p or р (Russian r)
     match = re.search(r'(\d+)\s*[pр]', line)
     if match:
         price = int(match.group(1))
-        # Remove the price part to get the name
         name = re.sub(r'\s*\d+\s*[pр]', '', line).strip()
         return name, price
     return None, None
@@ -24,30 +30,27 @@ category_map = {
 def normalize_category(line):
     """Remove trailing colon and spaces, then check if it's a known category"""
     cleaned = line.strip().rstrip(':').strip()
-    # Also remove any trailing spaces after colon
-    return category_map.get(cleaned.upper())  # case-insensitive
+    return category_map.get(cleaned.upper())
 
-def import_from_text_file(filename='dishes_list.txt'):
+def import_from_text_file(filename=DISHES_FILE):
     with open(filename, 'r', encoding='utf-8') as f:
         lines = f.readlines()
-    
+
     current_category = None
     dishes_to_add = []
     skipped = 0
-    
+
     for line in lines:
         line = line.strip()
         if not line:
             continue
-        
-        # Check if this line is a category header
+
         cat = normalize_category(line)
         if cat:
             current_category = cat
             print(f"Found category: {cat}")
             continue
-        
-        # If we are in a category, try to parse dish
+
         if current_category:
             name, price = parse_price(line)
             if name and price:
@@ -62,7 +65,7 @@ def import_from_text_file(filename='dishes_list.txt'):
             else:
                 skipped += 1
                 print(f"Skipped line: {line}")
-    
+
     # Add dishes to database (skip duplicates)
     with app.app_context():
         added = 0
@@ -79,11 +82,4 @@ def import_from_text_file(filename='dishes_list.txt'):
         print(f"Skipped {skipped} non-dish lines.")
 
 if __name__ == '__main__':
-    # Optional: clear all existing dishes? Only if you want to start fresh.
-    # Uncomment the next lines if you want to delete all current dishes before import.
-    # with app.app_context():
-    #     db.session.query(Dish).delete()
-    #     db.session.commit()
-    #     print("Cleared existing dishes.")
-    
     import_from_text_file()
